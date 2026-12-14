@@ -99,9 +99,11 @@ DEFAULT_SETTINGS = {
     # Cosine DISTANCE: 0 = identical, 1 = unrelated. Chunks further than this are ignored.
     "similarity_threshold": "0.75",
     "suggested_questions": json.dumps([
-        "What is your return policy?",
         "How long does delivery take?",
         "Which payment methods do you accept?",
+        "Can I return items I didn't use?",
+        "Where is your showroom and when is it open?",
+        "How do I open a business account?",
     ]),
 }
 

@@ -21,6 +21,9 @@ History = List[Dict[str, str]]  # [{"q": question, "a": answer}, ...]
 
 # ── Settings cache ────────────────────────────────────────────────────────────
 
+MAX_DEFAULT_FOLLOW_UPS = 5
+
+
 class SettingsCache:
     """Admin-editable settings, kept in memory and refreshed when the admin saves."""
 
@@ -218,9 +221,11 @@ class AIService:
             mode = "semantic"
         else:
             mode = "conversational"
-        if not follow_ups or mode == "fallback":
-            follow_ups = settings.suggestions()[:3]
-        return answer, follow_ups, mode
+        # Follow-ups about the answer only make sense when the documents actually answered it.
+        # Greetings, off-topic questions and "I couldn't find that" get the standard starter questions.
+        if mode != "semantic" or not follow_ups:
+            follow_ups = settings.suggestions()[:MAX_DEFAULT_FOLLOW_UPS]
+        return answer, follow_ups[:MAX_DEFAULT_FOLLOW_UPS], mode
 
     def suggest_category(self, content: str) -> str:
         try:
