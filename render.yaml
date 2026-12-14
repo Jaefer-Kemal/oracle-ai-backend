@@ -1,0 +1,35 @@
+# Render Blueprint: creates the API as a free Docker web service.
+# Secrets marked "sync: false" are entered by you in the Render dashboard.
+services:
+  - type: web
+    name: oracle-ai-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: ADMIN_USERNAME
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_DISPLAY_NAME
+        sync: false
+      - key: COHERE_API_KEY
+        sync: false
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: GOOGLE_MODEL
+        value: gemma-3-27b-it
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: DEMO_ENABLED
+        value: "true"

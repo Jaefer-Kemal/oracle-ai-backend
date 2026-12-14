@@ -1,126 +1,67 @@
-# 🛡️ Oracle AI Knowledge Base - Backend
+# Oracle AI: back end
 
-[![Python Version](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat&logo=python)](https://www.python.org/)
-[![Framework](https://img.shields.io/badge/Framework-FastAPI-009688?style=flat&logo=fastapi)](https://fastapi.tiangolo.com/)
-[![Database](https://img.shields.io/badge/Database-PostgreSQL-336791?style=flat&logo=postgresql)](https://www.postgresql.org/)
-[![Vector](https://img.shields.io/badge/Vector-pgvector-FF6F00?style=flat)](https://github.com/pgvector/pgvector)
-[![RAG](https://img.shields.io/badge/RAG-Cohere%20%2B%20Grok-blue?style=flat)](https://cohere.ai)
+An assistant that answers questions from a company's own documents. Staff upload files in the dashboard; visitors ask questions in a chat box on the company website; the team sees what people ask.
 
-A high-performance enterprise RAG (Retrieval-Augmented Generation) infrastructure. This backend orchestrates complex document processing, manages semantic vector storage, and provides a secure API for AI-powered intelligence.
+- **Search:** Cohere `embed-v4.0` turns documents and questions into vectors, stored in Postgres with pgvector. Cohere `rerank-v3.5` picks the best matches.
+- **Answers:** Google's Gemma 3 (27B) through the official Gemini API writes the reply from the matching passages, in the language the visitor used. OpenRouter's free models are a backup if Google is unavailable.
+- **API:** FastAPI, SQLAlchemy, JWT sign-in with roles.
 
-> **🙏 Special Acknowledgement & Credit**
->
-> The Grok integration in this project utilizes the reverse-engineered logic from the incredible [Grok-Api by realasfngl](https://github.com/realasfngl/Grok-Api). 
-> 
-> *The original Grok-Api is a free wrapper that allows you to interact with Grok's conversational AI without requiring official API access. It includes streaming support, proxy handling, and multi-worker deployment features. If you are looking for the standalone API, please check out and star their repository!*
+Live demo: https://oracle-ai-frontend.vercel.app (the dashboard demo is read-only).
 
----
+## How a question is answered
 
-## 🏗️ Core Architecture
+1. If the visitor's message depends on earlier messages or isn't in English, the model rewrites it as a short standalone English search query.
+2. Cohere embeds the query; Postgres returns the 12 closest passages; Cohere reranks them and keeps up to 4.
+3. Gemma writes the answer using only those passages, plus up to three follow-up questions.
+4. The question, answer and passages used are saved to the conversation.
 
-The system is designed with scalability and performance in mind, utilizing a modern AI stack.
+## Roles
 
-- **Semantic Intelligence Layer**: Uses **Cohere** for high-accuracy text embeddings and **Grok** for state-of-the-art generative answers.
-- **Persistence Layer**: PostgreSQL with `pgvector` for efficient similarity searches and relational metadata.
-- **Service Layer**: Decoupled AI services for easy swapping of models or providers.
-- **Security Layer**: Stateless JWT authentication with secure cookie-based refresh flows.
+| Role | Can do |
+|---|---|
+| `admin` | Everything: upload, delete, settings, all conversations |
+| `viewer` | Read-only demo: sees documents, settings and sample conversations only. `POST /auth/demo` returns a one-hour viewer token. |
 
----
+## Protection
 
-## ✨ Key Features
+- CORS allows only the origins in `ALLOWED_ORIGINS`.
+- Refresh token in an `HttpOnly`, `Secure`, `SameSite=None` cookie limited to `/auth`.
+- Startup refuses to run in production without strong JWT secrets, an admin password (10+ characters) and the API keys.
+- Public chat limits per visitor (per minute and per day) and a global daily cap, so the demo can't run up AI costs. Sign-in attempts are limited per address and per account.
+- Uploads: PDF, DOCX, TXT or MD only, 10 MB maximum, read in pieces.
+- Visitors can't mark chats as internal, can't write into sample conversations, and can't inject fake chat history: history is always read from the database.
+- Errors return a plain message without internal details.
 
-- **📂 Enterprise RAG**: Advanced file parsing and chunking with semantic retrieval.
-- **⚡ Dual-Engine AI**: Optimized pipeline using Cohere for "v3" embeddings and Grok for ultra-fast reasoning.
-- **🔐 Secure RBAC**: Strict administrative controls with protected API routes.
-- **💾 Soft-Purge Management**: Soft-delete logic for audit trails and "Trash" restoration capabilities.
-- **📊 Real-time Audit**: capturing WHO, WHAT, and WHEN for every critical system interaction.
-- **🛠️ Self-Healing Auth**: Automatic migration of environment-configured credentials to secure database storage on first boot.
+## Run locally
 
----
-
-## 🛠️ Technical Stack
-
-- **Language**: Python 3.10+ for rapid AI development.
-- **Framework**: [FastAPI](https://fastapi.tiangolo.com/) for asynchronous high-performance routing.
-- **Database**: [PostgreSQL (Neon)](https://neon.tech/) with `pgvector` for vector storage.
-- **ORM**: SQLAlchemy for robust database management.
-- **AI Services**: [Cohere](https://cohere.ai) (Embeddings) & [Grok](https://x.ai) (Generation).
-- **Security**: JWT (Access/Refresh), Bcrypt for password hashing.
-
----
-
-## 🚀 Getting Started
-
-### 1. Prerequisites
-- **Python** (3.10+)
-- **Poetry** (Package Manager)
-- **PostgreSQL** (with `pgvector` extension enabled)
-
-### 2. Environment Configuration
-Create a `.env` file at the `/backend` root:
+Requires Python 3.11+ and Postgres with the `vector` extension.
 
 ```bash
-# Database (Neon/Postgres)
-DATABASE_URL=postgresql://user:password@host/dbname?sslmode=require
-
-# AI API Keys
-COHERE_API_KEY=your_cohere_key_here
-# Note: Cohere provides a free "Trial" API key that supports 100 requests/min.
-# This codebase is optimized for this limit, ensuring high performance at zero cost.
-
-# Grok-Api is handled via reverse-engineering (no key required)
-
-# Security
-JWT_SECRET=your_super_secret_key_here
-JWT_REFRESH_SECRET=your_refresh_secret_key_here
-
-# Initial Admin Seeding (One-time process)
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=your_initial_password
-ADMIN_DISPLAY_NAME=Administrator
+cp .env.example .env        # fill in the values
+pip install -r requirements-dev.txt
+uvicorn main:app --reload
+python seed_demo.py         # optional: sample company documents and conversations
 ```
 
----
+API docs: http://localhost:8000/docs
 
-## 🏃 Operation Commands
-
-### 📦 Dependency Setup
-Install project dependencies using Poetry:
+## Tests
 
 ```bash
-poetry install
+TEST_DATABASE_URL=postgresql://postgres@localhost:5432/oracle_test pytest -q
 ```
 
-### 🔥 Start Server
-Launch the FastAPI development server:
+The tests use a real Postgres database and fake Cohere and model responses, so they need no API keys.
 
-```bash
-poetry run python main.py
-```
+## Deploy on Render (free)
 
----
+1. Create a free Postgres database on [Neon](https://neon.tech) and copy its connection string.
+2. In Render, choose **New > Blueprint** and select this repository. `render.yaml` creates the service.
+3. Fill in the secret values Render asks for (`DATABASE_URL`, `ALLOWED_ORIGINS`, admin account, `COHERE_API_KEY`, `GOOGLE_API_KEY`).
+4. After the first deploy, open the service's **Shell** and run `python seed_demo.py`.
 
-## 🧪 Development & Quality
+Free Render services sleep after 15 minutes without traffic and take about a minute to wake.
 
-### 🔐 Initial Admin Account Setup
-The system features a "Self-Healing" seeder. On the very first login, the system will check the `ADMIN_USERNAME` and `ADMIN_PASSWORD` from your `.env` file. If they are valid, it will automatically hash them and migrate them into secure database storage. 
+## License
 
-> [!IMPORTANT]
-> Once the first login is successful and the account is seeded, the system will use the database record. You can then change your credentials via the Admin Dashboard.
-
-### API Exploration (Swagger)
-The live interactive documentation is available at:
-**`http://localhost:8000/docs`**
-
----
-
-## 📂 Repository Structure
-
-```text
-├── core/               # Reverse-engineered AI engine (Grok-Api)
-├── auth.py             # JWT & Password security logic
-├── models.py           # Database schemas & SQLAlchemy models
-├── services.py         # AI provider implementations (Cohere/Grok)
-├── main.py             # FastAPI entry point & API routes
-└── .env                # Local secrets (never committed)
-```
+MIT

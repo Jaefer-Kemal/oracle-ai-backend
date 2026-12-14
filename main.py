@@ -1,71 +1,78 @@
 import asyncio
+import json
 import logging
 import sys
-import uuid
 import threading
-import os
+import time
+import uuid
 from datetime import datetime
-from typing import List, Dict, Optional
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Body, Request
+from typing import Dict, List, Optional, Union
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, text
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, func, desc
-from pydantic import BaseModel
-import time
 
-from models import SessionLocal, init_db, Document, VectorEntry, ChatHistory, AppSettings, ChatSession, User
-from services import CohereService, AIService, ParserService
-from core.providers.factory import ProviderFactory
-from auth import create_access_token, create_refresh_token, decode_access_token, decode_refresh_token, get_password_hash, verify_password, get_current_user
+import config
+from auth import (CurrentUser, create_access_token, create_refresh_token, decode_refresh_token,
+                  get_current_user, get_optional_user, get_password_hash, require_admin, verify_password)
+from models import (AppSettings, ChatHistory, ChatSession, Document, SessionLocal, User, VectorEntry,
+                    init_db)
+from ratelimit import client_ip, enforce
+from services import (AIService, CohereService, ParserService, chat_title, looks_like_greeting,
+                      settings)
 
-# --- Professional Logging Setup ---
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)]
-)
-logger = logging.getLogger("rag-backend")
-
-# --- API Metadata ---
-tags_metadata = [
-    {"name": "General", "description": "System status and public configuration."},
-    {"name": "Ingestion", "description": "Upload and process files or manual Q&A entries."},
-    {"name": "Query", "description": "Context-aware RAG search and AI generation."},
-    {"name": "Admin", "description": "Manage documents, trash, chat history, and system settings."},
-    {"name": "Auth", "description": "Authentication and user management."},
-]
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                    handlers=[logging.StreamHandler(sys.stdout)])
+logger = logging.getLogger("oracle.api")
 
 app = FastAPI(
-    title="Professional RAG API",
-    description="Corporate RAG system with Sessions, Soft-Delete, and Grok-powered intelligence.",
-    version="3.0.0",
-    openapi_tags=tags_metadata
+    title="Oracle AI API",
+    description="Answers questions from a company's own documents. Search by Cohere, answers by Google Gemma.",
+    version="4.0.0",
 )
 
-# Enable CORS
+origins = list(config.ALLOWED_ORIGINS)
+if not config.IS_PRODUCTION:
+    origins += ["http://localhost:3000", "http://127.0.0.1:3000"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=".*",
+    allow_origins=origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
-# --- Error Handling ---
-@app.exception_handler(Exception)
-def global_exception_handler(request: Request, exc: Exception):
-    logger.error(f"Unhandled Exception: {exc}", exc_info=True)
-    return JSONResponse(
-        status_code=500,
-        content={"status": "error", "message": "An internal server error occurred.", "detail": str(exc)}
-    )
 
-# Initialize Services
-cohere_service = CohereService()
-ai_service = AIService()
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_error(request: Request, exc: Exception):
+    logger.error("Unhandled error on %s %s", request.method, request.url.path, exc_info=exc)
+    return JSONResponse(status_code=500, content={"detail": "Something went wrong on our side. Please try again."})
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    return JSONResponse(status_code=422, content={"detail": "Some fields are missing or invalid.", "errors": exc.errors()})
+
+
+cohere_service: Optional[CohereService] = None
+ai_service: Optional[AIService] = None
 parser_service = ParserService()
 ingestion_lock = threading.Lock()
+
 
 def get_db():
     db = SessionLocal()
@@ -74,566 +81,541 @@ def get_db():
     finally:
         db.close()
 
-# --- Pydantic Schemas ---
+
+# ── Schemas ──────────────────────────────────────────────────────────────────
+
 class QueryRequest(BaseModel):
-    input: str
+    input: str = Field(..., min_length=1)
     session_id: Optional[str] = None
     is_internal: Optional[bool] = False
-    history: Optional[List[Dict[str, str]]] = None # List of {"q": "...", "a": "..."}
+    # Accepted for older clients and ignored: history is always read from the server.
+    history: Optional[List[Dict[str, str]]] = None
+
 
 class ManualKnowledgeRequest(BaseModel):
-    title: str
-    question: str
-    answer: str
-    category: Optional[str] = "Manual Entry"
+    title: str = Field(..., min_length=1, max_length=200)
+    question: str = Field(..., min_length=1, max_length=2000)
+    answer: str = Field(..., min_length=1, max_length=8000)
+    category: Optional[str] = Field("Manual entry", max_length=60)
+
 
 class ConfigUpdate(BaseModel):
-    greeting_message: Optional[str] = None
-    fallback_message: Optional[str] = None
-    similarity_threshold: Optional[str] = None
-    suggested_questions: Optional[str] = None
-    grok_model: Optional[str] = None
-    active_provider: Optional[str] = None
-    fallback_chain: Optional[str] = None
-    gemini_1psid: Optional[str] = None
-    gemini_1psidts: Optional[str] = None
+    greeting_message: Optional[str] = Field(None, max_length=500)
+    fallback_message: Optional[str] = Field(None, max_length=500)
+    similarity_threshold: Optional[str] = Field(None, max_length=10)
+    suggested_questions: Optional[str] = Field(None, max_length=3000)
+
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(..., max_length=100)
+    password: str = Field(..., max_length=200)
+
 
 class PasswordChangeRequest(BaseModel):
-    current_password: str
-    new_password: str
+    current_password: str = Field(..., max_length=200)
+    new_password: str = Field(..., min_length=10, max_length=200)
+
 
 class BulkDeleteRequest(BaseModel):
-    ids: List[__import__('typing').Union[str, int]]
+    ids: List[Union[str, int]] = Field(..., max_length=500)
 
-class StandardResponse(BaseModel):
-    status: str
-    message: str
-    success: Optional[bool] = None
-    chunks: Optional[int] = None
-    data: Optional[dict] = None
 
-class ProfileUpdate(BaseModel):
-    display_name: Optional[str] = None
-    new_password: Optional[str] = None
-    current_password: str
+# ── Startup ──────────────────────────────────────────────────────────────────
 
-# --- Lifecycle ---
 @app.on_event("startup")
-def on_startup():
-    logger.info("Initializing Database...")
+def on_startup() -> None:
+    global cohere_service, ai_service
+    missing = config.check_required()
+    if missing:
+        message = "Missing or invalid settings: " + ", ".join(missing)
+        if config.IS_PRODUCTION:
+            raise RuntimeError(message)
+        logger.warning(message)
     init_db()
-    
-    # Initialize AI Config Cache
+    cohere_service = CohereService()
+    ai_service = AIService()
     db = SessionLocal()
     try:
-        ProviderFactory.reload_config(db)
+        settings.reload(db)
     finally:
         db.close()
-        
-    logger.info("Backend Ready.")
+    logger.info("Oracle AI API ready. Answer model: %s", config.GOOGLE_MODEL if config.GOOGLE_API_KEY else config.OPENROUTER_MODEL)
 
-# --- Public Endpoints ---
 
-@app.get("/", tags=["General"], summary="Check API Status")
-def read_root():
-    return {"status": "online", "message": "Pro RAG API v3.0 Active."}
+# ── Public ───────────────────────────────────────────────────────────────────
 
-@app.get("/config/greeting", tags=["General"], summary="Fetch Greeting Message")
-def get_greeting(db: Session = Depends(get_db)):
-    setting = db.query(AppSettings).filter(AppSettings.key == "greeting_message").first()
-    return {"greeting": setting.value if setting else "Hello!"}
+@app.get("/", tags=["General"])
+def root():
+    return {"status": "online", "service": "Oracle AI API"}
 
-@app.get("/config/suggestions", tags=["General"], summary="Fetch Suggested Questions")
-def get_suggestions(db: Session = Depends(get_db)):
-    setting = db.query(AppSettings).filter(AppSettings.key == "suggested_questions").first()
-    import json
+
+@app.get("/health", tags=["General"])
+def health(db: Session = Depends(get_db)):
+    db.execute(text("SELECT 1"))
+    return {"status": "ok"}
+
+
+@app.get("/config/greeting", tags=["General"])
+def get_greeting():
+    return {"greeting": settings.get("greeting_message", "Hello!")}
+
+
+@app.get("/config/suggestions", tags=["General"])
+def get_suggestions():
+    return {"suggestions": settings.suggestions()}
+
+
+def _valid_uuid(value: Optional[str]) -> bool:
     try:
-        return {"suggestions": json.loads(setting.value) if setting else []}
-    except Exception:
-        return {"suggestions": []}
+        uuid.UUID(str(value))
+        return True
+    except (ValueError, TypeError):
+        return False
 
-# --- Ingestion Endpoints ---
 
-@app.post("/ingest", tags=["Ingestion"], response_model=StandardResponse, summary="Upload a File")
-def ingest_file(
-    file: UploadFile = File(...),
-    category: str = Form("General"),
-    db: Session = Depends(get_db),
-    user: str = Depends(get_current_user)
-):
-    with ingestion_lock:
-        content = file.file.read()
-        file_hash = parser_service.get_file_hash(content)
+def _apply_query_limits(request: Request, user: Optional[CurrentUser]) -> None:
+    if user and user.is_admin:
+        return
+    ip = client_ip(request)
+    enforce(f"q:min:{ip}", config.QUERY_LIMIT_PER_MINUTE, 60,
+            "You're asking quickly. Please wait a minute and try again.")
+    enforce(f"q:day:{ip}", config.QUERY_LIMIT_PER_DAY, 86400,
+            "You've reached today's question limit for this demo. Please come back tomorrow.")
+    enforce("q:global", config.QUERY_GLOBAL_LIMIT_PER_DAY, 86400,
+            "The demo has reached today's limit. Please try again tomorrow.")
 
-        existing = db.query(Document).filter(Document.file_hash == file_hash).first()
-        if existing:
-            if existing.is_deleted: # Restore if was in trash
-                existing.is_deleted = False
-                existing.deleted_at = None
-                db.commit()
-                return {"status": "restored", "message": "Document restored from trash."}
-            return {"status": "skipped", "success": False, "message": "Document already exists (duplicate hash). No changes made.", "chunks": 0}
 
-        ext = file.filename.split(".")[-1].lower()
-        try:
-            if ext == "pdf": raw_text = parser_service.extract_text_from_pdf(content)
-            elif ext == "docx": raw_text = parser_service.extract_text_from_docx(content)
-            elif ext == "md": raw_text = content.decode("utf-8")
-            else: raw_text = content.decode("utf-8")
-        except Exception as e:
-            raise HTTPException(status_code=400, detail="File parsing failed.")
+@app.post("/query", tags=["Query"])
+async def query_rag(req: QueryRequest, request: Request, db: Session = Depends(get_db),
+                    user: Optional[CurrentUser] = Depends(get_optional_user)):
+    started = time.time()
+    question = req.input.strip()[: config.MAX_QUESTION_CHARS]
+    if not question:
+        raise HTTPException(status_code=422, detail="Please type a question.")
+    _apply_query_limits(request, user)
 
-        # Auto-Categorization Logic
-        final_category = category
-        if category == "General" or not category:
-            try:
-                final_category = ai_service.suggest_category(raw_text, db)
-                logger.info(f"AI suggested category for '{file.filename}': {final_category}")
-            except Exception as e:
-                logger.warning(f"Failed to auto-categorize: {e}")
-                final_category = "General"
-
-        chunks = parser_service.chunk_text(raw_text)
-        embeddings = cohere_service.get_embeddings(chunks)
-
-        new_doc = Document(filename=file.filename, file_hash=file_hash, category=final_category, source_type="file")
-        db.add(new_doc)
-        db.commit()
-        db.refresh(new_doc)
-
-        # Batch commits to prevent packet overload / connection drops with huge 1536-dim vectors
-        for idx, (chunk, emb) in enumerate(zip(chunks, embeddings)):
-            entry = VectorEntry(doc_id=new_doc.id, content=chunk, embedding=emb, metadata_json={"category": final_category})
-            db.add(entry)
-            
-            if (idx + 1) % 50 == 0:
-                try:
-                    db.commit()
-                except Exception as e:
-                    db.rollback()
-                    logger.error(f"Error during batched insert at {idx+1}: {e}")
-                    raise HTTPException(status_code=500, detail="Database insertion failed.")
-
-        try:
-            db.commit()
-        except Exception as e:
-            db.rollback()
-            raise HTTPException(status_code=500, detail="Database final insertion failed.")
-        return {"status": "success", "success": True, "message": f"Ingested {len(chunks)} chunks from '{file.filename}'.", "chunks": len(chunks)}
-
-@app.post("/ingest/manual", tags=["Ingestion"], response_model=StandardResponse, summary="Add Manual Q&A")
-def ingest_manual(req: ManualKnowledgeRequest, db: Session = Depends(get_db), user: str = Depends(get_current_user)):
-    with ingestion_lock:
-        combined_text = f"Question: {req.question}\nAnswer: {req.answer}"
-        manual_hash = parser_service.get_file_hash(combined_text.encode())
-        
-        existing = db.query(Document).filter(Document.file_hash == manual_hash).first()
-        if existing:
-            if existing.is_deleted:
-                existing.is_deleted = False
-                db.commit()
-                return {"status": "restored", "success": True, "message": "Entry was in trash and has been restored.", "chunks": 1}
-            return {"status": "skipped", "success": False, "message": "An identical entry already exists in the knowledge base.", "chunks": 0}
-
-        embeddings = cohere_service.get_embeddings([combined_text])
-        new_doc = Document(filename=req.title, file_hash=manual_hash, category=req.category, source_type="manual")
-        db.add(new_doc)
-        db.commit()
-        db.refresh(new_doc)
-
-        entry = VectorEntry(doc_id=new_doc.id, content=combined_text, embedding=embeddings[0], metadata_json={"title": req.title})
-        db.add(entry)
-        db.commit()
-        return {"status": "success", "success": True, "message": f"Manual entry '{req.title}' added to knowledge base.", "chunks": 1}
-
-@app.post("/ingest/check", tags=["Ingestion"], summary="Check for similar facts")
-def check_synergy(req: ManualKnowledgeRequest, db: Session = Depends(get_db), user: str = Depends(get_current_user)):
-    """Check if a similar fact already exists to prevent duplicate ingestion."""
-    combined_text = f"Question: {req.question}\nAnswer: {req.answer}"
-    query_emb = cohere_service.get_embeddings([combined_text])[0]
-    
-    results = db.query(VectorEntry, VectorEntry.embedding.cosine_distance(query_emb).label("dist"))\
-        .join(Document)\
-        .filter(Document.is_deleted == False)\
-        .order_by("dist").limit(3).all()
-        
-    suggestions = []
-    for r in results:
-        if r.dist < 0.4: # Synergy threshold
-            suggestions.append({
-                "content": r.VectorEntry.content,
-                "score": round(1 - r.dist, 3)
-            })
-            
-    return {"suggestions": suggestions}
-
-# --- Query Endpoints ---
-
-@app.post("/query", tags=["Query"], summary="Ask a Question")
-async def query_rag(req: QueryRequest, db: Session = Depends(get_db)):
-    start_time = time.time()
-    
-    # Pulled from Factory Cache vs DB Query
-    # NOTE: 'similarity_threshold' is stored as a DISTANCE value (0.0=perfect, 1.0=no match)
-    # So a threshold of 0.85 means: include results with distance <= 0.85 (similarity >= 0.15)
-    threshold = float(ProviderFactory._config_cache.get("similarity_threshold", "0.85"))
-
-    # Session Management
-    session_id = req.session_id or str(uuid.uuid4())
-    session = db.query(ChatSession).filter(ChatSession.id == session_id).first()
-    
-    if not session:
-        session = ChatSession(id=session_id, title="New Conversation", is_internal=req.is_internal)
+    is_admin = bool(user and user.is_admin)
+    session = None
+    if _valid_uuid(req.session_id):
+        session = db.query(ChatSession).filter(ChatSession.id == str(req.session_id)).first()
+        # Visitors may not write into sample demo conversations or internal admin ones.
+        if session and (session.is_demo or (session.is_internal and not is_admin)):
+            session = None
+    if session is None:
+        session = ChatSession(id=str(uuid.uuid4()), title=chat_title(question),
+                              is_internal=bool(req.is_internal and is_admin))
         db.add(session)
         db.commit()
 
-    # Get History — prefer history passed in request (for stateless iframe), otherwise check DB
-    if req.history:
-        history_data = req.history[-10:]
-    else:
-        history_entries = db.query(ChatHistory).filter(ChatHistory.session_id == session_id).order_by(desc(ChatHistory.timestamp)).limit(10).all()
-        history_data = [{"q": h.query, "a": h.answer} for h in reversed(history_entries)]
+    previous = (db.query(ChatHistory).filter(ChatHistory.session_id == session.id)
+                .order_by(desc(ChatHistory.timestamp)).limit(6).all())
+    history = [{"q": h.query or "", "a": h.answer or ""} for h in reversed(previous)]
 
-    # 1. Query Reformulation — runs on ALL queries (not just history-backed ones)
-    # This strips personal noise ("my name is X") and extracts core intent
-    # 1. Query Reformulation (Threaded)
-    history_data_list = history_data # local ref
-    search_query = await asyncio.to_thread(ai_service.decontextualize_query, req.input, history_data_list, db)
-
-    # 2. Retrieval (Threaded - Safe)
-    resp = await asyncio.to_thread(cohere_service.get_embeddings, [search_query], input_type="search_query")
-    query_emb = resp[0]
-    
-    # Run the query in main thread or use a robust thread-safe pattern
-    # We'll use the main thread for the actual query to ensure session stability
-    results = db.query(VectorEntry, VectorEntry.embedding.cosine_distance(query_emb).label("dist"))\
-        .join(Document)\
-        .filter(Document.is_deleted == False)\
-        .order_by("dist").limit(5).all()
-    
-    # Corrected Logic: Threshold is a DISTANCE value.
-    # Lower distance = more similar. Filter: include if dist <= threshold.
-    valid_results = [r for r in results if r.dist <= threshold]
-    
-    # Debug: Log what we found
-    logger.info(f"Vector Search: {len(results)} raw results, {len(valid_results)} passed threshold ({threshold}) for query: '{search_query[:60]}'")
-    for r in results:
-        logger.info(f"  -> Doc: {r.VectorEntry.document.filename if r.VectorEntry.document else 'N/A'} | dist={r.dist:.4f} | similarity={round((1-r.dist)*100, 1)}% | passed={'YES' if r.dist <= threshold else 'NO'}")
-    
-    # Build source objects (Chunks)
-    sources = [
-        {
-            "id": r.VectorEntry.id, 
-            "doc_id": r.VectorEntry.doc_id, 
-            "content": r.VectorEntry.content,
-            "score": round(1 - r.dist, 3), 
-            "filename": r.VectorEntry.document.filename if r.VectorEntry.document else "Unknown",
-        }
-        for r in valid_results
-    ]
-
-    # 3. Hybrid Logic Decision
-    has_context = len(valid_results) > 0
-    context_chunks = [r["content"] for r in sources] if has_context else []
-    
-    try:
-        is_conv = not has_context  # pure conversational if no docs found
-        answer = await asyncio.to_thread(ai_service.generate_answer, req.input, context_chunks, db, history_data_list, is_conv)
-
-        # Strict Output Parsing: Validate against engine failure or safety fallback
-        expected_fallback = ProviderFactory._config_cache.get("fallback_message", "")
-        if answer.startswith("Error:") or answer.startswith("I am currently experiencing a processing error."):
-            mode = "error"
-        elif expected_fallback and answer.strip() == expected_fallback.strip():
-            mode = "fallback"
+    sources: List[dict] = []
+    chunks: List[str] = []
+    if not looks_like_greeting(question):
+        search_query = await asyncio.to_thread(ai_service.search_query, question, history)
+        query_vector = (await asyncio.to_thread(cohere_service.embed, [search_query], "search_query"))[0]
+        threshold = settings.threshold()
+        candidates = (db.query(VectorEntry, VectorEntry.embedding.cosine_distance(query_vector).label("dist"))
+                      .join(Document).filter(Document.is_deleted.is_(False))
+                      .order_by("dist").limit(12).all())
+        candidates = [c for c in candidates if c.dist <= threshold]
+        ranked = await asyncio.to_thread(cohere_service.rerank, search_query,
+                                         [c.VectorEntry.content for c in candidates], 4)
+        if ranked is not None:
+            picked = [(candidates[i], score) for i, score in ranked if score >= 0.1]
         else:
-            mode = "semantic" if has_context else "conversational"
-            
-    except Exception as e:
-        logger.error(f"AI Generation Error: {str(e)}")
-        answer = ProviderFactory._config_cache.get("fallback_message", "I am currently experiencing a processing error. Please retry your query shortly.")
-        mode = "error"
+            picked = [(c, 1 - c.dist) for c in candidates[:4]]
+        for row, score in picked:
+            entry = row.VectorEntry
+            chunks.append(entry.content)
+            sources.append({
+                "id": entry.id,
+                "doc_id": entry.doc_id,
+                "content": entry.content,
+                "score": round(float(score), 3),
+                "filename": entry.document.filename if entry.document else "Unknown",
+            })
 
-    # Parallel Post-Processing: Title + Follow-ups
-    background_tasks = []
-    
-    # Task: Title generation for first message
-    if not history_data:
-        background_tasks.append(asyncio.to_thread(ai_service.generate_chat_title, req.input, db))
-    else:
-        background_tasks.append(asyncio.sleep(0, result=None)) # placeholder
+    answer, follow_ups, mode = await asyncio.to_thread(ai_service.answer, question, chunks, history)
 
-    # Task: Dynamic Follow-ups Generation
-    if mode in ["semantic", "conversational", "fallback"]:
-        background_tasks.append(asyncio.to_thread(ai_service.generate_followups, answer, req.input, context_chunks, db, history_data))
-    else:
-        background_tasks.append(asyncio.sleep(0, result=[])) # placeholder
-
-    # Await all background tasks concurrently
-    results_async = await asyncio.gather(*background_tasks, return_exceptions=True)
-    
-    # Process Results
-    new_title = results_async[0] if not isinstance(results_async[0], Exception) else None
-    follow_ups = results_async[1] if not isinstance(results_async[1], Exception) else []
-
-    if new_title:
-        session.title = new_title
-
-    # Save History — stores context chunks as 'sources' like before
-    new_history = ChatHistory(
-        session_id=session_id,
-        query=req.input,
-        answer=answer,
-        context_used=sources
-    )
-    db.add(new_history)
+    db.add(ChatHistory(session_id=session.id, query=question, answer=answer, context_used=sources))
     session.updated_at = datetime.utcnow()
     db.commit()
 
     return {
         "answer": answer,
-        "session_id": session_id,
+        "session_id": session.id,
         "session_title": session.title,
         "sources": sources,
         "mode": mode,
         "follow_ups": follow_ups,
-        "latency": round(time.time() - start_time, 2)
+        "latency": round(time.time() - started, 2),
     }
 
-# --- Sessions & History ---
-@app.get("/sessions", tags=["Admin"])
-def list_sessions(
-    internal_only: bool = False,
-    scope: Optional[str] = "all",  # all | admin | public
-    sort: Optional[str] = "newest",  # newest | oldest
-    search: Optional[str] = None,
-    page: int = 1,
-    page_size: int = 20,
-    db: Session = Depends(get_db),
-    user: str = Depends(get_current_user)
-):
-    query = db.query(ChatSession)
-    if search:
-        query = query.filter(
-            (ChatSession.title.ilike(f"%{search}%")) | (ChatSession.id.ilike(f"%{search}%"))
-        )
-    if internal_only or scope == "admin":
-        query = query.filter(ChatSession.is_internal == True)
-    elif scope == "public":
-        query = query.filter(ChatSession.is_internal == False)
-    
-    if sort == "oldest":
-        query = query.order_by(ChatSession.updated_at)
-    else:
-        query = query.order_by(desc(ChatSession.updated_at))
-    
-    total = query.count()
-    results = query.offset((page - 1) * page_size).limit(page_size).all()
-    return {"total": total, "page": page, "page_size": page_size, "items": results}
-
-@app.get("/sessions/{session_id}", tags=["Admin"])
-def get_session_history(session_id: str, db: Session = Depends(get_db), user: str = Depends(get_current_user)):
-    return db.query(ChatHistory).filter(ChatHistory.session_id == session_id).order_by(ChatHistory.timestamp).all()
 
 @app.get("/public/sessions/{session_id}/history", tags=["Public"])
 def get_public_session_history(session_id: str, db: Session = Depends(get_db)):
-    """Publicly accessible history for guest sessions only."""
+    """History of a visitor's own chat. The ID is a random UUID only that visitor knows."""
+    if not _valid_uuid(session_id):
+        return []
     session = db.query(ChatSession).filter(ChatSession.id == session_id).first()
     if not session:
         return []
-    
-    # Security: If it's an internal session, it cannot be accessed without auth
     if session.is_internal:
-        raise HTTPException(status_code=403, detail="Unauthorized access for internal session")
-        
-    return db.query(ChatHistory).filter(ChatHistory.session_id == session_id).order_by(ChatHistory.timestamp).all()
+        raise HTTPException(status_code=403, detail="This conversation is private.")
+    return (db.query(ChatHistory).filter(ChatHistory.session_id == session_id)
+            .order_by(ChatHistory.timestamp).all())
 
-# --- Admin & Management ---
+
+# ── Ingestion (admin only) ───────────────────────────────────────────────────
+
+async def _read_upload(file: UploadFile) -> bytes:
+    limit = config.UPLOAD_MAX_MB * 1024 * 1024
+    data = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > limit:
+            raise HTTPException(status_code=413, detail=f"Files can be up to {config.UPLOAD_MAX_MB} MB.")
+    return bytes(data)
+
+
+def _store_document(db: Session, *, title: str, content_hash: str, category: str, source_type: str,
+                    chunks: List[str], metadata: dict) -> int:
+    vectors = cohere_service.embed(chunks)
+    doc = Document(filename=title, file_hash=content_hash, category=category, source_type=source_type)
+    db.add(doc)
+    db.flush()
+    for chunk, vector in zip(chunks, vectors):
+        db.add(VectorEntry(doc_id=doc.id, content=chunk, embedding=vector, metadata_json=metadata))
+    db.commit()
+    return len(chunks)
+
+
+@app.post("/ingest", tags=["Ingestion"])
+async def ingest_file(file: UploadFile = File(...), category: str = Form("General"),
+                      db: Session = Depends(get_db), user: CurrentUser = Depends(require_admin)):
+    filename = (file.filename or "upload").replace("\\", "/").split("/")[-1][:200]
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext not in config.UPLOAD_EXTENSIONS:
+        raise HTTPException(status_code=415, detail="Upload a PDF, Word (.docx), .txt or .md file.")
+    content = await _read_upload(file)
+    if not content:
+        raise HTTPException(status_code=400, detail="The file is empty.")
+
+    def work():
+        with ingestion_lock:
+            content_hash = parser_service.file_hash(content)
+            existing = db.query(Document).filter(Document.file_hash == content_hash).first()
+            if existing:
+                if existing.is_deleted:
+                    existing.is_deleted, existing.deleted_at = False, None
+                    db.commit()
+                    return {"status": "restored", "success": True, "message": "This file was in the trash and has been restored."}
+                return {"status": "skipped", "success": False, "chunks": 0, "message": "This file is already in the knowledge base."}
+            try:
+                raw = parser_service.extract_text(filename, content)
+            except Exception:
+                raise HTTPException(status_code=400, detail="The file could not be read. Check that it isn't damaged or password-protected.")
+            chunks = parser_service.chunk_text(raw)
+            if not chunks:
+                raise HTTPException(status_code=400, detail="No readable text was found in this file.")
+            final_category = (category or "").strip()[:60]
+            if not final_category or final_category == "General":
+                final_category = ai_service.suggest_category(raw)
+            count = _store_document(db, title=filename, content_hash=content_hash, category=final_category,
+                                    source_type="file", chunks=chunks, metadata={"category": final_category})
+            return {"status": "success", "success": True, "chunks": count,
+                    "message": f"Added '{filename}' ({count} sections)."}
+
+    return await asyncio.to_thread(work)
+
+
+@app.post("/ingest/manual", tags=["Ingestion"])
+def ingest_manual(req: ManualKnowledgeRequest, db: Session = Depends(get_db),
+                  user: CurrentUser = Depends(require_admin)):
+    with ingestion_lock:
+        combined = f"Question: {req.question}\nAnswer: {req.answer}"
+        content_hash = parser_service.file_hash(combined.encode())
+        existing = db.query(Document).filter(Document.file_hash == content_hash).first()
+        if existing:
+            if existing.is_deleted:
+                existing.is_deleted, existing.deleted_at = False, None
+                db.commit()
+                return {"status": "restored", "success": True, "chunks": 1, "message": "This entry was in the trash and has been restored."}
+            return {"status": "skipped", "success": False, "chunks": 0, "message": "An identical entry already exists."}
+        _store_document(db, title=req.title, content_hash=content_hash, category=req.category or "Manual entry",
+                        source_type="manual", chunks=[combined], metadata={"title": req.title})
+        return {"status": "success", "success": True, "chunks": 1, "message": f"Added '{req.title}'."}
+
+
+@app.post("/ingest/check", tags=["Ingestion"])
+def check_similar(req: ManualKnowledgeRequest, db: Session = Depends(get_db),
+                  user: CurrentUser = Depends(require_admin)):
+    vector = cohere_service.embed([f"Question: {req.question}\nAnswer: {req.answer}"])[0]
+    rows = (db.query(VectorEntry, VectorEntry.embedding.cosine_distance(vector).label("dist"))
+            .join(Document).filter(Document.is_deleted.is_(False)).order_by("dist").limit(3).all())
+    return {"suggestions": [{"content": r.VectorEntry.content, "score": round(1 - r.dist, 3)}
+                            for r in rows if r.dist < 0.4]}
+
+
+# ── Dashboard (viewer = read-only demo) ──────────────────────────────────────
+
+def _sessions_visible_to(user: CurrentUser, db: Session):
+    query = db.query(ChatSession)
+    if user.is_demo:
+        query = query.filter(ChatSession.is_demo.is_(True))
+    return query
+
+
+@app.get("/sessions", tags=["Admin"])
+def list_sessions(internal_only: bool = False, scope: Optional[str] = "all", sort: Optional[str] = "newest",
+                  search: Optional[str] = None, page: int = 1, page_size: int = 20,
+                  db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    page, page_size = max(page, 1), min(max(page_size, 1), 100)
+    query = _sessions_visible_to(user, db)
+    if search:
+        term = f"%{search[:100]}%"
+        query = query.filter(ChatSession.title.ilike(term) | ChatSession.id.ilike(term))
+    if internal_only or scope == "admin":
+        query = query.filter(ChatSession.is_internal.is_(True))
+    elif scope == "public":
+        query = query.filter(ChatSession.is_internal.is_(False))
+    query = query.order_by(ChatSession.updated_at if sort == "oldest" else desc(ChatSession.updated_at))
+    total = query.count()
+    items = query.offset((page - 1) * page_size).limit(page_size).all()
+    return {"total": total, "page": page, "page_size": page_size, "items": items}
+
+
+@app.get("/sessions/{session_id}", tags=["Admin"])
+def get_session_history(session_id: str, db: Session = Depends(get_db),
+                        user: CurrentUser = Depends(get_current_user)):
+    session = _sessions_visible_to(user, db).filter(ChatSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return (db.query(ChatHistory).filter(ChatHistory.session_id == session_id)
+            .order_by(ChatHistory.timestamp).all())
+
 
 @app.get("/admin/dashboard", tags=["Admin"])
-def admin_dashboard_stats(db: Session = Depends(get_db), user: str = Depends(get_current_user)):
-    doc_count = db.query(Document).filter(Document.is_deleted == False).count()
-    chunk_count = db.query(VectorEntry).join(Document).filter(Document.is_deleted == False).count()
-    chat_count = db.query(ChatHistory).count()
+def admin_dashboard_stats(db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    chats = db.query(ChatHistory).join(ChatSession)
+    if user.is_demo:
+        chats = chats.filter(ChatSession.is_demo.is_(True))
     return {
-        "total_documents": doc_count,
-        "total_vector_chunks": chunk_count,
-        "total_chats_handled": chat_count
+        "total_documents": db.query(Document).filter(Document.is_deleted.is_(False)).count(),
+        "total_vector_chunks": db.query(VectorEntry).join(Document).filter(Document.is_deleted.is_(False)).count(),
+        "total_chats_handled": chats.count(),
     }
+
+
+def _paged_documents(query, page: int, page_size: int, order):
+    page, page_size = max(page, 1), min(max(page_size, 1), 100)
+    total = query.count()
+    items = query.order_by(order).offset((page - 1) * page_size).limit(page_size).all()
+    return {"total": total, "page": page, "page_size": page_size, "items": items}
+
 
 @app.get("/admin/documents", tags=["Admin"])
-def list_documents(
-    category: Optional[str] = None, 
-    search: Optional[str] = None, 
-    page: int = 1,
-    page_size: int = 15,
-    db: Session = Depends(get_db),
-    user: str = Depends(get_current_user)
-):
-    query = db.query(Document).filter(Document.is_deleted == False)
-    if category: query = query.filter(Document.category == category)
-    if search: query = query.filter(Document.filename.ilike(f"%{search}%"))
-    
-    total = query.count()
-    items = query.order_by(desc(Document.created_at)).offset((page - 1) * page_size).limit(page_size).all()
-    return {"total": total, "page": page, "page_size": page_size, "items": items}
+def list_documents(category: Optional[str] = None, search: Optional[str] = None, page: int = 1,
+                   page_size: int = 15, db: Session = Depends(get_db),
+                   user: CurrentUser = Depends(get_current_user)):
+    query = db.query(Document).filter(Document.is_deleted.is_(False))
+    if category:
+        query = query.filter(Document.category == category)
+    if search:
+        query = query.filter(Document.filename.ilike(f"%{search[:100]}%"))
+    return _paged_documents(query, page, page_size, desc(Document.created_at))
+
 
 @app.get("/admin/trash", tags=["Admin"])
-def list_trash(
-    search: Optional[str] = None,
-    source_type: Optional[str] = None,
-    page: int = 1,
-    page_size: int = 15,
-    db: Session = Depends(get_db),
-    user: str = Depends(get_current_user)
-):
-    query = db.query(Document).filter(Document.is_deleted == True)
-    if search: query = query.filter(Document.filename.ilike(f"%{search}%"))
-    if source_type: query = query.filter(Document.source_type == source_type)
-    
-    total = query.count()
-    items = query.order_by(desc(Document.deleted_at)).offset((page - 1) * page_size).limit(page_size).all()
-    return {"total": total, "page": page, "page_size": page_size, "items": items}
+def list_trash(search: Optional[str] = None, source_type: Optional[str] = None, page: int = 1,
+               page_size: int = 15, db: Session = Depends(get_db),
+               user: CurrentUser = Depends(get_current_user)):
+    query = db.query(Document).filter(Document.is_deleted.is_(True))
+    if search:
+        query = query.filter(Document.filename.ilike(f"%{search[:100]}%"))
+    if source_type:
+        query = query.filter(Document.source_type == source_type)
+    return _paged_documents(query, page, page_size, desc(Document.deleted_at))
 
-@app.post("/admin/restore/{doc_id}", tags=["Admin"])
-def restore_doc(doc_id: int, db: Session = Depends(get_db), user: str = Depends(get_current_user)):
-    doc = db.query(Document).filter(Document.id == doc_id).first()
-    if not doc: raise HTTPException(status_code=404)
-    doc.is_deleted = False
-    doc.deleted_at = None
-    db.commit()
-    return {"status": "success"}
-
-@app.delete("/documents/{doc_id}", tags=["Admin"])
-def soft_delete_doc(doc_id: int, db: Session = Depends(get_db), user: str = Depends(get_current_user)):
-    doc = db.query(Document).filter(Document.id == doc_id).first()
-    if not doc: raise HTTPException(status_code=404)
-    doc.is_deleted = True
-    doc.deleted_at = datetime.utcnow()
-    db.commit()
-    return {"status": "success"}
-
-@app.delete("/admin/permanent/{doc_id}", tags=["Admin"])
-def permanent_delete(doc_id: int, db: Session = Depends(get_db), user: str = Depends(get_current_user)):
-    doc = db.query(Document).filter(Document.id == doc_id).first()
-    if not doc: raise HTTPException(status_code=404)
-    db.delete(doc) # Cascade handles VectorEntry
-    db.commit()
-    return {"status": "success"}
 
 @app.get("/admin/config", tags=["Admin"])
-def get_config(db: Session = Depends(get_db), user: str = Depends(get_current_user)):
-    return {s.key: s.value for s in db.query(AppSettings).all()}
+def get_config(db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    return {row.key: row.value for row in db.query(AppSettings).all()}
 
-@app.post("/admin/config", tags=["Admin"])
-def update_config(req: ConfigUpdate, db: Session = Depends(get_db), user: str = Depends(get_current_user)):
-    updates = req.dict(exclude_none=True)
-    for k, v in updates.items():
-        setting = db.query(AppSettings).filter(AppSettings.key == k).first()
-        if setting: setting.value = str(v)
-        else: db.add(AppSettings(key=k, value=str(v)))
+
+# ── Changes (admin only) ─────────────────────────────────────────────────────
+
+def _get_doc(db: Session, doc_id: int) -> Document:
+    doc = db.query(Document).filter(Document.id == doc_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return doc
+
+
+@app.post("/admin/restore/{doc_id}", tags=["Admin"])
+def restore_doc(doc_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(require_admin)):
+    doc = _get_doc(db, doc_id)
+    doc.is_deleted, doc.deleted_at = False, None
     db.commit()
-    
-    # Critical: Reload Config Cache in Factory immediately after update
-    ProviderFactory.reload_config(db)
-    
     return {"status": "success"}
 
-# --- Auth Endpoints ---
-@app.post("/auth/login", tags=["Auth"])
-def login(req: LoginRequest, response: __import__('fastapi').Response, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.username == req.username).first()
-    
-    if not user or not verify_password(req.password, user.hashed_password):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    
-    valid_user = user.username
-    from auth import ACCESS_TOKEN_EXPIRE_MINUTES, REFRESH_TOKEN_EXPIRE_DAYS
-    access_token = create_access_token(data={"sub": valid_user})
-    refresh_token = create_refresh_token(data={"sub": valid_user})
-    
-    response.set_cookie(
-        key="oracle_refresh",
-        value=refresh_token,
-        httponly=True,
-        secure=False,
-        samesite="lax",
-        max_age=60 * 60 * 24 * REFRESH_TOKEN_EXPIRE_DAYS
-    )
-    return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "username": valid_user,
-        "expires_in": ACCESS_TOKEN_EXPIRE_MINUTES * 60
-    }
 
-@app.post("/auth/change-password", tags=["Auth"])
-def change_password(req: PasswordChangeRequest, db: Session = Depends(get_db), username: str = Depends(get_current_user)):
-    user = db.query(User).filter(User.username == username).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-        
-    if not verify_password(req.current_password, user.hashed_password):
-        raise HTTPException(status_code=400, detail="Incorrect current password")
-    
-    user.hashed_password = get_password_hash(req.new_password)
+@app.delete("/documents/{doc_id}", tags=["Admin"])
+def soft_delete_doc(doc_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(require_admin)):
+    doc = _get_doc(db, doc_id)
+    doc.is_deleted, doc.deleted_at = True, datetime.utcnow()
     db.commit()
-    
-    logger.info(f"Password changed successfully for user: {username}")
-    return {"status": "success", "message": "Password updated successfully."}
+    return {"status": "success"}
 
-@app.post("/auth/refresh", tags=["Auth"])
-def refresh_token_endpoint(request: Request, response: __import__('fastapi').Response):
-    """Exchange a valid refresh token (httpOnly cookie) for a new access token."""
-    refresh_cookie = request.cookies.get("oracle_refresh")
-    if not refresh_cookie:
-        raise HTTPException(status_code=401, detail="No refresh token")
-    payload = decode_refresh_token(refresh_cookie)
-    if not payload:
-        raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
-    username = payload.get("sub")
-    access_token = create_access_token(data={"sub": username})
-    from auth import ACCESS_TOKEN_EXPIRE_MINUTES
-    return {"access_token": access_token, "expires_in": ACCESS_TOKEN_EXPIRE_MINUTES * 60}
 
-@app.post("/auth/logout", tags=["Auth"])
-def logout(response: __import__('fastapi').Response):
-    response.delete_cookie("oracle_refresh")
-    return {"status": "logged out"}
+@app.delete("/admin/permanent/{doc_id}", tags=["Admin"])
+def permanent_delete(doc_id: int, db: Session = Depends(get_db), user: CurrentUser = Depends(require_admin)):
+    db.delete(_get_doc(db, doc_id))
+    db.commit()
+    return {"status": "success"}
 
-@app.get("/auth/me", tags=["Auth"])
-def get_me(username: str = Depends(get_current_user)):
-    import os
-    return {"username": username, "display_name": os.getenv("ADMIN_DISPLAY_NAME", username)}
 
-# --- Sessions Delete ---
+@app.post("/documents/bulk-delete", tags=["Admin"])
+def bulk_delete_documents(req: BulkDeleteRequest, db: Session = Depends(get_db),
+                          user: CurrentUser = Depends(require_admin)):
+    ids = [int(i) for i in req.ids if str(i).isdigit()]
+    db.query(Document).filter(Document.id.in_(ids)).update(
+        {"is_deleted": True, "deleted_at": datetime.utcnow()}, synchronize_session=False)
+    db.commit()
+    return {"status": "success", "deleted": len(ids)}
+
+
 @app.delete("/sessions/{session_id}", tags=["Admin"])
-def delete_session(session_id: str, db: Session = Depends(get_db), user: str = Depends(get_current_user)):
-    sess = db.query(ChatSession).filter(ChatSession.id == session_id).first()
-    if not sess: raise HTTPException(status_code=404)
-    db.delete(sess)
+def delete_session(session_id: str, db: Session = Depends(get_db), user: CurrentUser = Depends(require_admin)):
+    session = db.query(ChatSession).filter(ChatSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    db.delete(session)
     db.commit()
     return {"status": "success"}
+
 
 @app.post("/sessions/bulk-delete", tags=["Admin"])
-def bulk_delete_sessions(req: BulkDeleteRequest, db: Session = Depends(get_db), user: str = Depends(get_current_user)):
-    db.query(ChatSession).filter(ChatSession.id.in_(req.ids)).delete(synchronize_session=False)
+def bulk_delete_sessions(req: BulkDeleteRequest, db: Session = Depends(get_db),
+                         user: CurrentUser = Depends(require_admin)):
+    ids = [str(i) for i in req.ids]
+    db.query(ChatSession).filter(ChatSession.id.in_(ids)).delete(synchronize_session=False)
     db.commit()
-    return {"status": "success", "deleted": len(req.ids)}
+    return {"status": "success", "deleted": len(ids)}
 
-# --- Bulk Document Delete ---
-@app.post("/documents/bulk-delete", tags=["Admin"])
-def bulk_delete_documents(req: BulkDeleteRequest, db: Session = Depends(get_db), user: str = Depends(get_current_user)):
-    now = datetime.utcnow()
-    db.query(Document).filter(Document.id.in_(req.ids)).update(
-        {"is_deleted": True, "deleted_at": now}, synchronize_session=False
-    )
+
+@app.post("/admin/config", tags=["Admin"])
+def update_config(req: ConfigUpdate, db: Session = Depends(get_db), user: CurrentUser = Depends(require_admin)):
+    updates = req.model_dump(exclude_none=True)
+    if "similarity_threshold" in updates:
+        try:
+            value = float(updates["similarity_threshold"])
+        except ValueError:
+            raise HTTPException(status_code=422, detail="The match threshold must be a number between 0.05 and 1.")
+        if not 0.05 <= value <= 1:
+            raise HTTPException(status_code=422, detail="The match threshold must be between 0.05 and 1.")
+    if "suggested_questions" in updates:
+        try:
+            items = json.loads(updates["suggested_questions"])
+            assert isinstance(items, list) and all(isinstance(i, str) for i in items)
+        except (ValueError, AssertionError):
+            raise HTTPException(status_code=422, detail="Suggested questions must be a list of text items.")
+    for key, value in updates.items():
+        row = db.query(AppSettings).filter(AppSettings.key == key).first()
+        if row:
+            row.value = str(value)
+        else:
+            db.add(AppSettings(key=key, value=str(value)))
     db.commit()
-    return {"status": "success", "deleted": len(req.ids)}
+    settings.reload(db)
+    return {"status": "success"}
+
+
+# ── Auth ─────────────────────────────────────────────────────────────────────
+
+def _set_refresh_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key="oracle_refresh", value=token, httponly=True, secure=config.COOKIE_SECURE,
+        samesite=config.COOKIE_SAMESITE, max_age=60 * 60 * 24 * config.REFRESH_TOKEN_DAYS, path="/auth",
+    )
+
+
+@app.post("/auth/login", tags=["Auth"])
+def login(req: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    ip = client_ip(request)
+    enforce(f"login:{ip}", config.LOGIN_LIMIT_PER_MINUTE, 60, "Too many sign-in attempts. Wait a minute and try again.")
+    enforce(f"login-user:{req.username.lower()}", config.LOGIN_LIMIT_PER_MINUTE * 2, 900,
+            "Too many sign-in attempts for this account. Try again in 15 minutes.")
+    user = db.query(User).filter(User.username == req.username).first()
+    if not user or not verify_password(req.password, user.hashed_password):
+        raise HTTPException(status_code=401, detail="Wrong username or password.")
+    _set_refresh_cookie(response, create_refresh_token(user.username, user.role))
+    return {
+        "access_token": create_access_token(user.username, user.role),
+        "token_type": "bearer",
+        "username": user.username,
+        "role": user.role,
+        "expires_in": config.ACCESS_TOKEN_MINUTES * 60,
+    }
+
+
+@app.post("/auth/demo", tags=["Auth"])
+def demo_login(request: Request):
+    """Read-only access to the dashboard for portfolio visitors. No refresh token."""
+    if not config.DEMO_ENABLED:
+        raise HTTPException(status_code=404, detail="The demo is turned off.")
+    enforce(f"demo:{client_ip(request)}", 10, 3600, "Too many demo sessions. Try again later.")
+    return {
+        "access_token": create_access_token("demo", "viewer", config.DEMO_TOKEN_MINUTES),
+        "token_type": "bearer",
+        "username": "demo",
+        "role": "viewer",
+        "expires_in": config.DEMO_TOKEN_MINUTES * 60,
+    }
+
+
+@app.post("/auth/refresh", tags=["Auth"])
+def refresh(request: Request, response: Response, db: Session = Depends(get_db)):
+    payload = decode_refresh_token(request.cookies.get("oracle_refresh", ""))
+    if not payload:
+        raise HTTPException(status_code=401, detail="Your session has ended. Please sign in again.")
+    user = db.query(User).filter(User.username == payload["sub"]).first()
+    if not user:
+        raise HTTPException(status_code=401, detail="Your session has ended. Please sign in again.")
+    _set_refresh_cookie(response, create_refresh_token(user.username, user.role))
+    return {"access_token": create_access_token(user.username, user.role),
+            "role": user.role, "expires_in": config.ACCESS_TOKEN_MINUTES * 60}
+
+
+@app.post("/auth/logout", tags=["Auth"])
+def logout(response: Response):
+    response.delete_cookie("oracle_refresh", path="/auth", secure=config.COOKIE_SECURE,
+                           samesite=config.COOKIE_SAMESITE)
+    return {"status": "logged out"}
+
+
+@app.get("/auth/me", tags=["Auth"])
+def get_me(user: CurrentUser = Depends(get_current_user)):
+    display = "Demo visitor" if user.is_demo else (config.ADMIN_DISPLAY_NAME if user.username == config.ADMIN_USERNAME else user.username)
+    return {"username": user.username, "display_name": display, "role": user.role, "read_only": user.is_demo}
+
+
+@app.post("/auth/change-password", tags=["Auth"])
+def change_password(req: PasswordChangeRequest, db: Session = Depends(get_db),
+                    user: CurrentUser = Depends(require_admin)):
+    record = db.query(User).filter(User.username == user.username).first()
+    if not record or not verify_password(req.current_password, record.hashed_password):
+        raise HTTPException(status_code=400, detail="Your current password is not correct.")
+    record.hashed_password = get_password_hash(req.new_password)
+    db.commit()
+    return {"status": "success", "message": "Password updated."}
+
 
 if __name__ == "__main__":
     import uvicorn

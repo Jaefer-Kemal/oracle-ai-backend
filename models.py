@@ -1,187 +1,161 @@
-import os
+import json
 import logging
 from datetime import datetime
-from sqlalchemy import create_engine, Column, Integer, String, Text, JSON, DateTime, ForeignKey, Boolean
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, relationship
+
 from pgvector.sqlalchemy import Vector
-from dotenv import load_dotenv
+from sqlalchemy import (JSON, Boolean, Column, DateTime, ForeignKey, Integer,
+                        String, Text, create_engine, inspect, text)
+from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 
-logger = logging.getLogger("rag-backend")
+import config
 
-load_dotenv()
+logger = logging.getLogger("oracle.models")
 
-# Database Setup (Neon/Postgres)
-DATABASE_URL = os.getenv("DATABASE_URL")
-if not DATABASE_URL:
-    logger.error("FATAL: DATABASE_URL environment variable is not set. Check Cloud Run secrets.")
-    # We allow the engine to be created with a placeholder to let the app import and log the error properly
-    _db_url = "postgresql://invalid:invalid@localhost/invalid"
-else:
-    _db_url = DATABASE_URL
+def _database_url(url: str) -> str:
+    """Use the psycopg2 driver for plain postgres:// URLs (as given by Neon and Render)."""
+    url = url or "postgresql://invalid:invalid@localhost/invalid"
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg2://" + url[len(prefix):]
+    return url
+
 
 engine = create_engine(
-    _db_url,
-    pool_pre_ping=True,        # Test connection before use — kills stale Neon connections
-    pool_recycle=300,          # Recycle connections every 5 min to avoid Neon idle drops
+    _database_url(config.DATABASE_URL),
+    pool_pre_ping=True,   # drop stale connections (serverless Postgres closes idle ones)
+    pool_recycle=300,
     pool_size=5,
-    max_overflow=10,
+    max_overflow=5,
     connect_args={"connect_timeout": 10},
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
 
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String, unique=True, index=True)
     hashed_password = Column(String)
+    role = Column(String, default="admin", nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
+
 
 class Document(Base):
     __tablename__ = "documents"
-
     id = Column(Integer, primary_key=True, index=True)
     filename = Column(String, index=True)
     file_hash = Column(String, unique=True, index=True)
     category = Column(String, index=True, default="General")
     source_type = Column(String)  # 'file' or 'manual'
     created_at = Column(DateTime, default=datetime.utcnow)
-    
-    # Soft Delete Fields
     is_deleted = Column(Boolean, default=False)
     deleted_at = Column(DateTime, nullable=True)
-    
-    # Relationship to embeddings
     embeddings = relationship("VectorEntry", back_populates="document", cascade="all, delete-orphan")
+
 
 class VectorEntry(Base):
     __tablename__ = "embeddings"
-
     id = Column(Integer, primary_key=True, index=True)
     doc_id = Column(Integer, ForeignKey("documents.id", ondelete="CASCADE"))
     content = Column(Text)
-    embedding = Column(Vector(1536))  # embed-v4.0 default dimension
+    embedding = Column(Vector(config.EMBED_DIMENSIONS))
     metadata_json = Column(JSON)
-
     document = relationship("Document", back_populates="embeddings")
+
 
 class ChatSession(Base):
     __tablename__ = "chat_sessions"
-    id = Column(String, primary_key=True) # UUID or custom string from frontend
-    title = Column(String, default="New Conversation")
+    id = Column(String, primary_key=True)  # UUID created by the server
+    title = Column(String, default="New conversation")
     is_internal = Column(Boolean, default=False)
+    # Sample conversations shown in the read-only demo. Real visitor chats are never shown there.
+    is_demo = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-
     messages = relationship("ChatHistory", back_populates="session", cascade="all, delete-orphan")
+
 
 class ChatHistory(Base):
     __tablename__ = "chat_history"
-
     id = Column(Integer, primary_key=True, index=True)
     session_id = Column(String, ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=True)
     query = Column(Text)
     answer = Column(Text)
     context_used = Column(JSON)
     timestamp = Column(DateTime, default=datetime.utcnow)
-
     session = relationship("ChatSession", back_populates="messages")
+
 
 class AppSettings(Base):
     __tablename__ = "app_settings"
-
     key = Column(String, primary_key=True)
     value = Column(Text)
 
-def init_db():
-    from sqlalchemy import text, inspect
-    
-    # 1. Enable Vector Extension
-    with engine.connect() as conn:
+
+DEFAULT_SETTINGS = {
+    "greeting_message": "Hello! Ask me anything about our products, delivery or policies.",
+    "fallback_message": "I couldn't find that in our documents. Please contact our team and we'll help you directly.",
+    # Cosine DISTANCE: 0 = identical, 1 = unrelated. Chunks further than this are ignored.
+    "similarity_threshold": "0.75",
+    "suggested_questions": json.dumps([
+        "What is your return policy?",
+        "How long does delivery take?",
+        "Which payment methods do you accept?",
+    ]),
+}
+
+# Settings from the old Grok / cookie-based setup. Removed on startup.
+RETIRED_SETTINGS = ["grok_model", "active_provider", "fallback_chain", "gemini_1psid", "gemini_1psidts",
+                    "admin_username", "admin_password", "admin_password_hash"]
+
+
+def _add_column(conn, table: str, column: str, ddl: str) -> None:
+    columns = [c["name"] for c in inspect(conn).get_columns(table)]
+    if column not in columns:
+        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+        logger.info("Migration: added %s.%s", table, column)
+
+
+def init_db() -> None:
+    with engine.begin() as conn:
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-        conn.commit()
-    
-    # 2. Basic Table Creation
     Base.metadata.create_all(bind=engine)
-    
-    # 3. Self-Healing Migrations (Missing Column Check)
-    inspector = inspect(engine)
-    with engine.connect() as conn:
-        # Check 'documents' table
-        doc_cols = [c["name"] for c in inspector.get_columns("documents")]
-        if "is_deleted" not in doc_cols:
-            conn.execute(text("ALTER TABLE documents ADD COLUMN is_deleted BOOLEAN DEFAULT FALSE"))
-            print("Migration: Added is_deleted to documents")
-        if "deleted_at" not in doc_cols:
-            conn.execute(text("ALTER TABLE documents ADD COLUMN deleted_at TIMESTAMP"))
-            print("Migration: Added deleted_at to documents")
-            
-        # Check 'chat_history' table
-        hist_cols = [c["name"] for c in inspector.get_columns("chat_history")]
-        if "session_id" not in hist_cols:
-            conn.execute(text("ALTER TABLE chat_history ADD COLUMN session_id VARCHAR REFERENCES chat_sessions(id) ON DELETE CASCADE"))
-            print("Migration: Added session_id to chat_history")
-            
-        # Check 'chat_sessions' table
-        sess_cols = [c["name"] for c in inspector.get_columns("chat_sessions")]
-        if "is_internal" not in sess_cols:
-            conn.execute(text("ALTER TABLE chat_sessions ADD COLUMN is_internal BOOLEAN DEFAULT FALSE"))
-            print("Migration: Added is_internal to chat_sessions")
-        
-        # Cleanup legacy Gemini cookies
-        conn.execute(text("DELETE FROM app_settings WHERE key IN ('gemini_1psid', 'gemini_1psidts')"))
-        print("Migration: Purged legacy Gemini cookies")
-        
-        # Check vector dimension — must match the current embedding model
-        # embed-v4.0 = 1536 dims. If the column is wrong size, clear and recreate.
-        try:
-            result = conn.execute(text("""
-                SELECT atttypmod 
-                FROM pg_attribute 
-                JOIN pg_class ON pg_attribute.attrelid = pg_class.oid
-                WHERE pg_class.relname = 'embeddings' AND pg_attribute.attname = 'embedding'
-            """)).fetchone()
-            if result and result[0] != 1536:
-                logger.warning(f"Vector dimension mismatch (found {result[0]}, need 1536). Dropping old embeddings...")
-                conn.execute(text("DELETE FROM embeddings"))
-                conn.execute(text("ALTER TABLE embeddings DROP COLUMN embedding"))
-                conn.execute(text("ALTER TABLE embeddings ADD COLUMN embedding vector(1536)"))
-                logger.info("Migration: Rebuilt embedding column to 1536 dimensions for embed-v4.0")
-        except Exception as e:
-            logger.warning(f"Could not check vector dimension: {e}")
-        
-        conn.commit()
-    
-    # 4. Pre-populate defaults and Initialize User
+
+    with engine.begin() as conn:
+        _add_column(conn, "documents", "is_deleted", "BOOLEAN DEFAULT FALSE")
+        _add_column(conn, "documents", "deleted_at", "TIMESTAMP")
+        _add_column(conn, "chat_sessions", "is_internal", "BOOLEAN DEFAULT FALSE")
+        _add_column(conn, "chat_sessions", "is_demo", "BOOLEAN DEFAULT FALSE")
+        _add_column(conn, "users", "role", "VARCHAR DEFAULT 'admin' NOT NULL")
+        conn.execute(text("DELETE FROM app_settings WHERE key = ANY(:keys)"), {"keys": RETIRED_SETTINGS})
+
+        dim = conn.execute(text("""
+            SELECT atttypmod FROM pg_attribute
+            JOIN pg_class ON pg_attribute.attrelid = pg_class.oid
+            WHERE pg_class.relname = 'embeddings' AND pg_attribute.attname = 'embedding'
+        """)).scalar()
+        if dim and dim != config.EMBED_DIMENSIONS:
+            logger.warning("Embedding size changed (%s -> %s). Clearing stored embeddings.", dim, config.EMBED_DIMENSIONS)
+            conn.execute(text("DELETE FROM embeddings"))
+            conn.execute(text("ALTER TABLE embeddings DROP COLUMN embedding"))
+            conn.execute(text(f"ALTER TABLE embeddings ADD COLUMN embedding vector({config.EMBED_DIMENSIONS})"))
+
     db = SessionLocal()
     try:
-        # User initialization from .env
-        import os
         if not db.query(User).first():
+            if not config.ADMIN_PASSWORD or len(config.ADMIN_PASSWORD) < 10:
+                raise RuntimeError(
+                    "No admin account exists. Set ADMIN_USERNAME and ADMIN_PASSWORD "
+                    "(at least 10 characters) and restart."
+                )
             from auth import get_password_hash
-            default_user = os.getenv("ADMIN_USERNAME", "admin")
-            default_pass = os.getenv("ADMIN_PASSWORD", "admin123")
-            db.add(User(username=default_user, hashed_password=get_password_hash(default_pass)))
-            logger.info("Created default admin user from environment variables.")
+            db.add(User(username=config.ADMIN_USERNAME, hashed_password=get_password_hash(config.ADMIN_PASSWORD), role="admin"))
+            logger.info("Created admin account '%s'.", config.ADMIN_USERNAME)
 
-        # Cleanup old AppSettings for auth
-        stale_settings = db.query(AppSettings).filter(AppSettings.key.in_(["admin_username", "admin_password", "admin_password_hash"])).all()
-        for s in stale_settings:
-            db.delete(s)
-
-        defaults = {
-            "greeting_message": "Hello! I am your AI assistant. How can I help you today?",
-            "fallback_message": "I'm sorry, I couldn't find specific information about that in my database. Please contact our support team at support@company.com for further assistance.",
-            "similarity_threshold": "0.5",
-            "grok_model": "grok-3-auto",
-            "active_provider": "grok",
-            "fallback_chain": '["grok", "gemini", "g4f"]',
-            "suggested_questions": '["What topics are covered in the knowledge base?", "How can I contact support?", "What are your business hours?", "How do I get started?", "What services do you offer?"]'
-        }
-        for k, v in defaults.items():
-            if not db.query(AppSettings).filter(AppSettings.key == k).first():
-                db.add(AppSettings(key=k, value=v))
+        for key, value in DEFAULT_SETTINGS.items():
+            if not db.query(AppSettings).filter(AppSettings.key == key).first():
+                db.add(AppSettings(key=key, value=value))
         db.commit()
     finally:
         db.close()

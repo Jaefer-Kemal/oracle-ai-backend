@@ -1,87 +1,110 @@
-import os
-import bcrypt
-from datetime import datetime, timedelta
+"""Tokens, passwords and roles.
+
+Roles:
+  admin  - full access to the dashboard
+  viewer - read-only access, used for the public demo
+"""
+from datetime import datetime, timedelta, timezone
 from typing import Optional
-from jose import jwt, JWTError
-from dotenv import load_dotenv
+
+import bcrypt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError, jwt
 
-load_dotenv()
-
-JWT_SECRET = os.getenv("JWT_SECRET")
-JWT_REFRESH_SECRET = os.getenv("JWT_REFRESH_SECRET")
-
-if not JWT_SECRET or not JWT_REFRESH_SECRET:
-    raise ValueError("FATAL ERROR: JWT_SECRET and JWT_REFRESH_SECRET must be explicitly set in the .env file for security purposes.")
+import config
 
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60  # 1 hour access tokens
-REFRESH_TOKEN_EXPIRE_DAYS = 30    # 30-day refresh tokens
-
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login", auto_error=False)
 
-def get_password_hash(password: str) -> str:
-    """Hash a password using bcrypt."""
-    pwd_bytes = password.encode('utf-8')
-    salt = bcrypt.gensalt()
-    hashed = bcrypt.hashpw(pwd_bytes, salt)
-    return hashed.decode('utf-8')
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify a password using bcrypt."""
+class CurrentUser:
+    def __init__(self, username: str, role: str) -> None:
+        self.username = username
+        self.role = role
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
+
+    @property
+    def is_demo(self) -> bool:
+        return self.role == "viewer"
+
+
+def get_password_hash(password: str) -> str:
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(plain: str, hashed: str) -> bool:
     try:
-        password_bytes = plain_password.encode('utf-8')
-        hashed_bytes = hashed_password.encode('utf-8')
-        return bcrypt.checkpw(password_bytes, hashed_bytes)
-    except Exception:
+        return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+    except (ValueError, TypeError):
         return False
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
-    to_encode = data.copy()
-    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
-    to_encode.update({"exp": expire, "type": "access"})
-    return jwt.encode(to_encode, JWT_SECRET, algorithm=ALGORITHM)
 
-def create_refresh_token(data: dict) -> str:
-    to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-    to_encode.update({"exp": expire, "type": "refresh"})
-    return jwt.encode(to_encode, JWT_REFRESH_SECRET, algorithm=ALGORITHM)
+def _encode(data: dict, secret: str, expires: timedelta, kind: str) -> str:
+    payload = dict(data)
+    payload.update({"exp": datetime.now(timezone.utc) + expires, "type": kind})
+    return jwt.encode(payload, secret, algorithm=ALGORITHM)
+
+
+def create_access_token(username: str, role: str, minutes: Optional[int] = None) -> str:
+    return _encode(
+        {"sub": username, "role": role},
+        config.JWT_SECRET,
+        timedelta(minutes=minutes or config.ACCESS_TOKEN_MINUTES),
+        "access",
+    )
+
+
+def create_refresh_token(username: str, role: str) -> str:
+    return _encode(
+        {"sub": username, "role": role},
+        config.JWT_REFRESH_SECRET,
+        timedelta(days=config.REFRESH_TOKEN_DAYS),
+        "refresh",
+    )
+
+
+def _decode(token: str, secret: str, kind: str) -> Optional[dict]:
+    try:
+        payload = jwt.decode(token, secret, algorithms=[ALGORITHM])
+    except JWTError:
+        return None
+    if payload.get("type") != kind or not payload.get("sub"):
+        return None
+    return payload
+
 
 def decode_access_token(token: str) -> Optional[dict]:
-    try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=[ALGORITHM])
-        if payload.get("type") != "access":
-            return None
-        return payload
-    except JWTError:
-        return None
+    return _decode(token, config.JWT_SECRET, "access")
+
 
 def decode_refresh_token(token: str) -> Optional[dict]:
-    try:
-        payload = jwt.decode(token, JWT_REFRESH_SECRET, algorithms=[ALGORITHM])
-        if payload.get("type") != "refresh":
-            return None
-        return payload
-    except JWTError:
-        return None
+    return _decode(token, config.JWT_REFRESH_SECRET, "refresh")
 
-def get_current_user(token: str = Depends(oauth2_scheme)):
-    """Strong authentication dependency for protected routes."""
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-    if not token:
-        raise credentials_exception
-    
-    payload = decode_access_token(token)
-    if payload is None:
-        raise credentials_exception
-        
-    username: str = payload.get("sub")
-    if username is None:
-        raise credentials_exception
-    return username
+
+def get_current_user(token: Optional[str] = Depends(oauth2_scheme)) -> CurrentUser:
+    payload = decode_access_token(token) if token else None
+    if not payload:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Sign in to continue.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return CurrentUser(payload["sub"], payload.get("role", "viewer"))
+
+
+def get_optional_user(token: Optional[str] = Depends(oauth2_scheme)) -> Optional[CurrentUser]:
+    payload = decode_access_token(token) if token else None
+    return CurrentUser(payload["sub"], payload.get("role", "viewer")) if payload else None
+
+
+def require_admin(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+    if not user.is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This is a read-only demo. Changes are turned off.",
+        )
+    return user
