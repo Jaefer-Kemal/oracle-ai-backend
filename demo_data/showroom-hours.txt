@@ -1,4 +1,5 @@
-# Showroom, warehouse and opening hours
+SHOWROOM, WAREHOUSE AND OPENING HOURS
+=====================================
 
 Showroom: Bole Road, Addis Ababa. Open Monday to Friday 8:30 to 18:00 and Saturday 8:30 to 13:00. Closed on Sundays and public holidays.
 

@@ -23,9 +23,9 @@ DATA_DIR = pathlib.Path(__file__).parent / "demo_data"
 CATEGORIES = {
     "company-overview.md": "Company",
     "delivery.md": "Delivery",
-    "payment.md": "Payment",
+    "price-list-2026.pdf": "Payment",
     "returns-warranty.md": "Returns",
-    "branches-hours.md": "Locations",
+    "showroom-hours.txt": "Locations",
 }
 
 SAMPLE_CONVERSATIONS = [
@@ -55,13 +55,15 @@ SAMPLE_CONVERSATIONS = [
 def seed_documents(db) -> None:
     cohere = CohereService()
     parser = ParserService()
-    for path in sorted(DATA_DIR.glob("*.md")):
+    # A mix of file types (.md, .txt, .pdf), read by the same parser as admin uploads.
+    files = sorted(p for p in DATA_DIR.iterdir() if p.suffix.lower() in {".md", ".txt", ".pdf", ".docx"})
+    for path in files:
         content = path.read_bytes()
         content_hash = parser.file_hash(content)
         if db.query(Document).filter(Document.file_hash == content_hash).first():
             log.info("Skip %s (already loaded)", path.name)
             continue
-        chunks = parser.chunk_text(content.decode("utf-8"))
+        chunks = parser.chunk_text(parser.extract_text(path.name, content))
         vectors = cohere.embed(chunks)
         category = CATEGORIES.get(path.name, "General")
         doc = Document(filename=path.name, file_hash=content_hash, category=category, source_type="file")
