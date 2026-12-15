@@ -5,6 +5,7 @@ services:
     name: oracle-ai-api
     runtime: docker
     plan: free
+    region: frankfurt
     healthCheckPath: /health
     envVars:
       - key: ENVIRONMENT
@@ -32,4 +33,6 @@ services:
       - key: OPENROUTER_API_KEY
         sync: false
       - key: DEMO_ENABLED
+        value: "true"
+      - key: SEED_DEMO_ON_START # loads the five demo files and sample chats; safe to repeat
         value: "true"

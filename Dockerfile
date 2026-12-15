@@ -18,4 +18,5 @@ RUN useradd --create-home appuser
 USER appuser
 
 # Render, Cloud Run and most hosts pass PORT
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT} --proxy-headers --forwarded-allow-ips='*'"]
+# SEED_DEMO_ON_START=true loads demo_data/ (skips files already loaded) before starting.
+CMD ["sh", "-c", "if [ \"$SEED_DEMO_ON_START\" = true ]; then python seed_demo.py || echo 'Demo seed failed; starting anyway'; fi; exec uvicorn main:app --host 0.0.0.0 --port ${PORT} --proxy-headers --forwarded-allow-ips='*'"]
