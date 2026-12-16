@@ -71,10 +71,10 @@ OPENROUTER_SITE_URL = os.getenv("OPENROUTER_SITE_URL", "https://jaeferkemal.pro.
 LLM_TIMEOUT_SECONDS = _int("LLM_TIMEOUT_SECONDS", 40)
 
 # Abuse limits for the public chat
-# How many proxies sit in front of the API and append to X-Forwarded-For (Render's own proxy chain).
-# The visitor's address is then the Nth entry from the right. Entries further left can be forged by the caller.
-# 0 = old behaviour (first entry, which a caller can forge).
-TRUSTED_PROXY_HOPS = _int("TRUSTED_PROXY_HOPS", 0)
+# X-Forwarded-For on Render is: <whatever the caller sent>, <visitor>, <Cloudflare edge>, <Render proxy>
+# (measured on the live service), so the visitor's address is the 3rd entry from the right. Anything further
+# left can be forged by the caller. Set 0 to use the first entry (only for hosts without a trusted proxy chain).
+TRUSTED_PROXY_HOPS = _int("TRUSTED_PROXY_HOPS", 3)
 # Visitor chats older than this are deleted on startup. Sample and admin chats are kept.
 VISITOR_CHAT_RETENTION_DAYS = _int("VISITOR_CHAT_RETENTION_DAYS", 14)
 QUERY_LIMIT_PER_MINUTE = _int("QUERY_LIMIT_PER_MINUTE", 6)

@@ -30,6 +30,8 @@ services:
         sync: false
       - key: GOOGLE_MODEL
         value: gemini-3.1-flash-lite
+      - key: TRUSTED_PROXY_HOPS # visitor address is the 3rd entry from the right of X-Forwarded-For on Render
+        value: "3"
       - key: DEMO_ENABLED
         value: "true"
       - key: SEED_DEMO_ON_START # loads the five demo files and sample chats; safe to repeat

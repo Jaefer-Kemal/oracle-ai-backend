@@ -3,8 +3,6 @@
 The demo runs as a single instance, so memory is enough. If you scale to several
 instances, move these counters to Redis.
 """
-import logging
-import os
 import threading
 import time
 from collections import defaultdict, deque
@@ -52,8 +50,6 @@ def client_ip(request: Request) -> str:
     """The visitor's address. Proxies append to X-Forwarded-For, so the entries a caller wrote sit on the left;
     only the entry added by our own proxy chain (TRUSTED_PROXY_HOPS from the right) can be trusted."""
     entries = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
-    if request.headers.get("x-xff-debug") == "1":  # TEMPORARY: measuring the proxy chain
-        logging.getLogger("oracle.xff").info("XFF_DEBUG entries=%s peer=%s", entries, request.client.host if request.client else None)
     if entries:
         hops = config.TRUSTED_PROXY_HOPS
         if hops > 0 and len(entries) >= hops:
