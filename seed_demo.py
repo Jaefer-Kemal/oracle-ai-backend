@@ -12,7 +12,7 @@ import pathlib
 import uuid
 from datetime import datetime, timedelta
 
-from models import ChatHistory, ChatSession, Document, SessionLocal, init_db
+from models import ChatHistory, ChatSession, Document, SessionLocal, VectorEntry, init_db
 from services import CohereService, ParserService
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -118,7 +118,47 @@ def seed_documents(db) -> None:
         log.info("Loaded %s (%d sections)", path.name, len(chunks))
 
 
-def seed_conversations(db) -> None:
+# Answers staff typed in the dashboard (source_type "manual"), to show the Files / Typed answers filter.
+TYPED_ANSWERS = [
+    ("Typed answer: sales phone number",
+     "Question: What is the sales phone number?\nAnswer: Call the sales desk on +251 11 000 0000 from 8:30 to 17:30, Monday to Saturday. "
+     "For after-hours orders, send a message to sales@example.com and we reply the next morning."),
+    ("Typed answer: payment by Telebirr",
+     "Question: Can I pay for a delivery order with Telebirr?\nAnswer: Yes. Pay with Telebirr before dispatch and send the confirmation message to sales@example.com. "
+     "The order is released the same day."),
+]
+
+
+def seed_typed_answers(db, cohere: CohereService, parser: ParserService) -> None:
+    for title, text in TYPED_ANSWERS:
+        content_hash = parser.file_hash(text.encode("utf-8"))
+        if db.query(Document).filter(Document.file_hash == content_hash).first():
+            continue
+        vector = cohere.embed([text])[0]
+        doc = Document(filename=title, file_hash=content_hash, category="Typed answers", source_type="manual")
+        db.add(doc)
+        db.flush()
+        db.add(VectorEntry(doc_id=doc.id, content=text, embedding=vector, metadata_json={"title": title}))
+        db.commit()
+        log.info("Added typed answer: %s", title)
+
+
+def sources_for(db, cohere: CohereService, question: str) -> list:
+    """The passages the assistant would use for this question, in the same shape the live /query saves."""
+    vector = cohere.embed([question], "search_query")[0]
+    rows = (db.query(VectorEntry, VectorEntry.embedding.cosine_distance(vector).label("dist"))
+            .join(Document).filter(Document.is_deleted.is_(False)).order_by("dist").limit(12).all())
+    if not rows:
+        return []
+    ranked = cohere.rerank(question, [r.VectorEntry.content for r in rows], 4)
+    if ranked is None:
+        return []
+    picked = [(rows[i].VectorEntry, score) for i, score in ranked if score >= 0.3]
+    return [{"id": v.id, "doc_id": v.doc_id, "content": v.content, "score": round(float(score), 3),
+             "filename": v.document.filename} for v, score in picked]
+
+
+def seed_conversations(db, cohere: CohereService) -> None:
     db.query(ChatSession).filter(ChatSession.is_demo.is_(True)).delete(synchronize_session=False)
     db.commit()
     start = datetime.utcnow() - timedelta(days=4)
@@ -128,7 +168,8 @@ def seed_conversations(db) -> None:
                               created_at=when, updated_at=when)
         db.add(session)
         for turn, (question, answer) in enumerate(conversation):
-            db.add(ChatHistory(session_id=session.id, query=question, answer=answer, context_used=[],
+            db.add(ChatHistory(session_id=session.id, query=question, answer=answer,
+                               context_used=sources_for(db, cohere, question),
                                timestamp=when + timedelta(minutes=turn)))
     db.commit()
     log.info("Created %d sample conversations", len(SAMPLE_CONVERSATIONS))
@@ -139,6 +180,7 @@ if __name__ == "__main__":
     database = SessionLocal()
     try:
         seed_documents(database)
-        seed_conversations(database)
+        seed_typed_answers(database, CohereService(), ParserService())
+        seed_conversations(database, CohereService())
     finally:
         database.close()

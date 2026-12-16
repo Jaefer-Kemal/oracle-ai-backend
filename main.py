@@ -456,12 +456,14 @@ def _paged_documents(query, page: int, page_size: int, order):
 
 
 @app.get("/admin/documents", tags=["Admin"])
-def list_documents(category: Optional[str] = None, search: Optional[str] = None, page: int = 1,
-                   page_size: int = 15, db: Session = Depends(get_db),
+def list_documents(category: Optional[str] = None, search: Optional[str] = None,
+                   source_type: Optional[str] = None, page: int = 1, page_size: int = 15, db: Session = Depends(get_db),
                    user: CurrentUser = Depends(get_current_user)):
     query = db.query(Document).filter(Document.is_deleted.is_(False))
     if category:
         query = query.filter(Document.category == category)
+    if source_type in ("file", "manual"):
+        query = query.filter(Document.source_type == source_type)
     if search:
         query = query.filter(Document.filename.ilike(f"%{search[:100]}%"))
     return _paged_documents(query, page, page_size, desc(Document.created_at))
