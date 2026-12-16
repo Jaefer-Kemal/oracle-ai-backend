@@ -1,6 +1,6 @@
 """Text generation through official APIs only.
 
-Order: Google (Gemma by default, via the official Gemini API) first, then OpenRouter
+Order: Google (Gemini, via the official Gemini API) first, then OpenRouter
 as a backup. Embeddings and reranking are not here; they use Cohere (services.py).
 """
 import logging

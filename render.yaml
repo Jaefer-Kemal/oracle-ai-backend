@@ -34,5 +34,5 @@ services:
         value: "3"
       - key: DEMO_ENABLED
         value: "true"
-      - key: SEED_DEMO_ON_START # loads the five demo files and sample chats; safe to repeat
+      - key: SEED_DEMO_ON_START # loads the 17 demo files and sample chats; safe to repeat
         value: "true"
