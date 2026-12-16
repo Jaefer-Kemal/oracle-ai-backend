@@ -5,7 +5,7 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Union
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
@@ -31,7 +31,7 @@ logger = logging.getLogger("oracle.api")
 
 app = FastAPI(
     title="Oracle AI API",
-    description="Answers questions from a company's own documents. Search by Cohere, answers by Google Gemma.",
+    description="Answers questions from a company's own documents. Search by Cohere, answers by Google Gemini.",
     version="4.0.0",
 )
 
@@ -122,6 +122,25 @@ class BulkDeleteRequest(BaseModel):
 
 # ── Startup ──────────────────────────────────────────────────────────────────
 
+def purge_old_visitor_chats() -> int:
+    """Delete visitor chats past the retention period. Sample (demo) and admin (internal) chats stay."""
+    if config.VISITOR_CHAT_RETENTION_DAYS <= 0:
+        return 0
+    cutoff = datetime.utcnow() - timedelta(days=config.VISITOR_CHAT_RETENTION_DAYS)
+    db = SessionLocal()
+    try:
+        removed = (db.query(ChatSession)
+                   .filter(ChatSession.is_demo.isnot(True), ChatSession.is_internal.isnot(True),
+                           ChatSession.updated_at < cutoff)
+                   .delete(synchronize_session=False))
+        db.commit()
+        if removed:
+            logger.info("Removed %d visitor chats older than %d days.", removed, config.VISITOR_CHAT_RETENTION_DAYS)
+        return removed
+    finally:
+        db.close()
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     global cohere_service, ai_service
@@ -132,6 +151,7 @@ def on_startup() -> None:
             raise RuntimeError(message)
         logger.warning(message)
     init_db()
+    purge_old_visitor_chats()
     cohere_service = CohereService()
     ai_service = AIService()
     db = SessionLocal()
@@ -185,6 +205,42 @@ def _apply_query_limits(request: Request, user: Optional[CurrentUser]) -> None:
             "The demo has reached today's limit. Please try again tomorrow.")
 
 
+def _open_session(db: Session, requested_id: Optional[str], question: str, is_admin: bool, internal: bool):
+    """Find or create the chat session. Returns (session id, title, recent history). Runs in a worker thread."""
+    session = None
+    if _valid_uuid(requested_id):
+        session = db.query(ChatSession).filter(ChatSession.id == str(requested_id)).first()
+        # Visitors may not write into sample demo conversations or internal admin ones.
+        if session and (session.is_demo or (session.is_internal and not is_admin)):
+            session = None
+    if session is None:
+        session = ChatSession(id=str(uuid.uuid4()), title=chat_title(question), is_internal=internal)
+        db.add(session)
+        db.commit()
+    previous = (db.query(ChatHistory).filter(ChatHistory.session_id == session.id)
+                .order_by(desc(ChatHistory.timestamp)).limit(6).all())
+    history = [{"q": h.query or "", "a": h.answer or ""} for h in reversed(previous)]
+    return session.id, session.title, history
+
+
+def _nearest_chunks(db: Session, query_vector, max_distance: float) -> List[dict]:
+    """The 12 closest chunks within the distance limit, as plain dicts. Runs in a worker thread."""
+    rows = (db.query(VectorEntry, VectorEntry.embedding.cosine_distance(query_vector).label("dist"))
+            .join(Document).filter(Document.is_deleted.is_(False))
+            .order_by("dist").limit(12).all())
+    return [{"id": r.VectorEntry.id, "doc_id": r.VectorEntry.doc_id, "content": r.VectorEntry.content,
+             "filename": r.VectorEntry.document.filename if r.VectorEntry.document else "Unknown",
+             "dist": float(r.dist)} for r in rows if r.dist <= max_distance]
+
+
+def _save_turn(db: Session, session_id: str, question: str, answer: str, sources: List[dict]) -> None:
+    db.add(ChatHistory(session_id=session_id, query=question, answer=answer, context_used=sources))
+    session = db.query(ChatSession).filter(ChatSession.id == session_id).first()
+    if session:
+        session.updated_at = datetime.utcnow()
+    db.commit()
+
+
 @app.post("/query", tags=["Query"])
 async def query_rag(req: QueryRequest, request: Request, db: Session = Depends(get_db),
                     user: Optional[CurrentUser] = Depends(get_optional_user)):
@@ -195,59 +251,38 @@ async def query_rag(req: QueryRequest, request: Request, db: Session = Depends(g
     _apply_query_limits(request, user)
 
     is_admin = bool(user and user.is_admin)
-    session = None
-    if _valid_uuid(req.session_id):
-        session = db.query(ChatSession).filter(ChatSession.id == str(req.session_id)).first()
-        # Visitors may not write into sample demo conversations or internal admin ones.
-        if session and (session.is_demo or (session.is_internal and not is_admin)):
-            session = None
-    if session is None:
-        session = ChatSession(id=str(uuid.uuid4()), title=chat_title(question),
-                              is_internal=bool(req.is_internal and is_admin))
-        db.add(session)
-        db.commit()
-
-    previous = (db.query(ChatHistory).filter(ChatHistory.session_id == session.id)
-                .order_by(desc(ChatHistory.timestamp)).limit(6).all())
-    history = [{"q": h.query or "", "a": h.answer or ""} for h in reversed(previous)]
+    session_id, session_title, history = await asyncio.to_thread(
+        _open_session, db, req.session_id, question, is_admin, bool(req.is_internal and is_admin))
 
     sources: List[dict] = []
     chunks: List[str] = []
     if not looks_like_greeting(question):
         search_query = await asyncio.to_thread(ai_service.search_query, question, history)
         query_vector = (await asyncio.to_thread(cohere_service.embed, [search_query], "search_query"))[0]
-        threshold = settings.threshold()
-        candidates = (db.query(VectorEntry, VectorEntry.embedding.cosine_distance(query_vector).label("dist"))
-                      .join(Document).filter(Document.is_deleted.is_(False))
-                      .order_by("dist").limit(12).all())
-        candidates = [c for c in candidates if c.dist <= threshold]
+        candidates = await asyncio.to_thread(_nearest_chunks, db, query_vector, settings.threshold())
         ranked = await asyncio.to_thread(cohere_service.rerank, search_query,
-                                         [c.VectorEntry.content for c in candidates], 4)
+                                         [c["content"] for c in candidates], 4)
         if ranked is not None:
             picked = [(candidates[i], score) for i, score in ranked if score >= 0.1]
         else:
-            picked = [(c, 1 - c.dist) for c in candidates[:4]]
+            picked = [(c, 1 - c["dist"]) for c in candidates[:4]]
         for row, score in picked:
-            entry = row.VectorEntry
-            chunks.append(entry.content)
+            chunks.append(row["content"])
             sources.append({
-                "id": entry.id,
-                "doc_id": entry.doc_id,
-                "content": entry.content,
+                "id": row["id"],
+                "doc_id": row["doc_id"],
+                "content": row["content"],
                 "score": round(float(score), 3),
-                "filename": entry.document.filename if entry.document else "Unknown",
+                "filename": row["filename"],
             })
 
     answer, follow_ups, mode = await asyncio.to_thread(ai_service.answer, question, chunks, history)
-
-    db.add(ChatHistory(session_id=session.id, query=question, answer=answer, context_used=sources))
-    session.updated_at = datetime.utcnow()
-    db.commit()
+    await asyncio.to_thread(_save_turn, db, session_id, question, answer, sources)
 
     return {
         "answer": answer,
-        "session_id": session.id,
-        "session_title": session.title,
+        "session_id": session_id,
+        "session_title": session_title,
         "sources": sources,
         "mode": mode,
         "follow_ups": follow_ups,

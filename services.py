@@ -250,13 +250,25 @@ class ParserService:
         ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
         if ext == "pdf":
             reader = PdfReader(BytesIO(content))
-            return "\n".join((page.extract_text() or "") for page in reader.pages)
+            # Layout mode keeps a table row on one line; the default mode puts every cell on its own line,
+            # which separates a product from its price.
+            pages = [page.extract_text(extraction_mode="layout") or "" for page in reader.pages]
+            return ParserService.tidy_layout_text("\n".join(pages))
         if ext == "docx":
             doc = DocxDocument(BytesIO(content))
             return "\n".join(p.text for p in doc.paragraphs)
         if ext in {"txt", "md"}:
             return content.decode("utf-8", errors="replace")
         raise ValueError(f"Unsupported file type: .{ext}")
+
+    @staticmethod
+    def tidy_layout_text(text: str) -> str:
+        """Table columns come out as wide gaps; write them as " | " and drop padding and blank-line runs."""
+        lines = []
+        for line in text.replace("\r\n", "\n").split("\n"):
+            line = re.sub(r"[ \t]{3,}", " | ", line.strip())
+            lines.append(re.sub(r"[ \t]{2,}", " ", line))
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
     @staticmethod
     def file_hash(content: bytes) -> str:
