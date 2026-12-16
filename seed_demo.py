@@ -153,7 +153,7 @@ def sources_for(db, cohere: CohereService, question: str) -> list:
     ranked = cohere.rerank(question, [r.VectorEntry.content for r in rows], 4)
     if ranked is None:
         return []
-    picked = [(rows[i].VectorEntry, score) for i, score in ranked if score >= 0.3]
+    picked = [(rows[i].VectorEntry, score) for i, score in ranked if score >= 0.1]
     return [{"id": v.id, "doc_id": v.doc_id, "content": v.content, "score": round(float(score), 3),
              "filename": v.document.filename} for v, score in picked]
 
@@ -169,7 +169,7 @@ def seed_conversations(db, cohere: CohereService) -> None:
         db.add(session)
         for turn, (question, answer) in enumerate(conversation):
             db.add(ChatHistory(session_id=session.id, query=question, answer=answer,
-                               context_used=sources_for(db, cohere, question),
+                               context_used=[] if answer == FALLBACK else sources_for(db, cohere, question),
                                timestamp=when + timedelta(minutes=turn)))
     db.commit()
     log.info("Created %d sample conversations", len(SAMPLE_CONVERSATIONS))
